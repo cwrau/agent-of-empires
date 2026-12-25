@@ -5,6 +5,8 @@ import { useMemo, useSyncExternalStore } from "react";
 import type { PromptAttachmentInput } from "./acpTypes";
 import {
   clearAttachments,
+  clearOwnAttachments,
+  type ClearOutcome,
   deleteAttachmentsUpTo,
   listAttachmentSessionIds,
   loadAttachments,
@@ -56,6 +58,21 @@ function writeMarker(sessionId: string, saved: boolean, rev: Revision): boolean 
   // Storage refused the write; a leftover saved marker would resurrect the draft, so drop it.
   if (!saved) safeRemoveItem(attachmentKey(sessionId));
   return false;
+}
+
+/** Points the marker at `state` (or removes it when nothing is stored), but only while it still carries `expected`.
+ *  Checked at the write, so a marker another tab published while `state` was being read is kept. False when the
+ *  marker moved on. */
+function replaceMarkerAt(
+  sessionId: string,
+  expected: Revision,
+  state: { rev: Revision; saved: boolean } | undefined,
+): boolean {
+  const current = readMarker(sessionId);
+  if (!current || compareRevisions(current.rev, expected) !== 0) return false;
+  if (state) safeSetItem(attachmentKey(sessionId), `${state.saved ? "S" : "C"}:${state.rev[0]}:${state.rev[1]}`);
+  else safeRemoveItem(attachmentKey(sessionId));
+  return true;
 }
 
 // Sessions that already toasted "storage full"; a successful write re-arms the toast.
@@ -281,19 +298,36 @@ async function withSessionLock(sessionId: string, fn: () => Promise<void>): Prom
   await locks.request(`aoe-attachment-draft:${sessionId}`, fn);
 }
 
+/** One pass of `reconcileMarker`; true when it changed the marker. With `unbacked`, a marker still carrying that
+ *  revision (a write that never landed) is pointed at what is stored, or removed when nothing is. */
+async function syncMarker(sessionId: string, unbacked?: Revision): Promise<boolean> {
+  const state = await loadState(sessionId);
+  if (unbacked && replaceMarkerAt(sessionId, unbacked, state)) {
+    notify(sessionId);
+    return true;
+  }
+  if (!state) return false;
+  const current = readMarker(sessionId);
+  const order = current ? compareRevisions(current.rev, state.rev) : -1;
+  // Equal revisions differ only when a clear replaced the very files the marker names.
+  if (order > 0 || (order === 0 && current?.saved === state.saved)) return false;
+  if (!writeMarker(sessionId, state.saved, state.rev)) return false;
+  notify(sessionId);
+  return true;
+}
+
 /** Makes the marker at least as new as the stored state. Every operation ends here once its
  *  IndexedDB transaction is done, so a marker clobbered by an interleaved write in another tab
  *  converges to the newest committed draft or clear: the stored revision (tombstones included)
- *  is the authoritative order. */
-async function reconcileMarker(sessionId: string): Promise<void> {
+ *  is the authoritative order. Without Web Locks the lock excludes nothing across tabs, and a marker
+ *  read-then-write can still be overtaken, so the committed state is re-read after each change until it
+ *  agrees. */
+async function reconcileMarker(sessionId: string, unbacked?: Revision): Promise<void> {
   try {
     await withSessionLock(sessionId, async () => {
-      const state = await loadState(sessionId);
-      if (!state) return;
-      const current = readMarker(sessionId);
-      if (current && compareRevisions(current.rev, state.rev) >= 0) return;
-      if (writeMarker(sessionId, state.saved, state.rev)) notify(sessionId);
+      await syncMarker(sessionId, unbacked);
     });
+    for (let pass = 0; pass < 3 && (await syncMarker(sessionId)); pass++);
   } catch {
     // IndexedDB unavailable; the marker keeps what the operation itself wrote.
   }
@@ -317,16 +351,54 @@ function chainAttachmentWrite<T>(sessionId: string, write: () => Promise<T>): Pr
   return next;
 }
 
+// The revisions of the stored attachment state this tab wrote or restored for each Session, so a send can tell files
+// another tab stored since from its own. A save that did not land is not among them: it left whatever was there.
+const ownAttachmentRevs = new Map<string, Revision[]>();
+
+/** The stored state is now at `rev`: older own revisions are superseded, newer ones stay. */
+function adoptStoredRevision(sessionId: string, rev: Revision): void {
+  const newer = (ownAttachmentRevs.get(sessionId) ?? []).filter((r) => compareRevisions(r, rev) > 0);
+  ownAttachmentRevs.set(sessionId, [...newer, rev]);
+}
+
+/** One transaction clears the files stored at an own revision; if even a tombstone does not fit, one frees them. */
+async function clearOwnStored(sessionId: string, own: readonly Revision[]): Promise<ClearOutcome> {
+  try {
+    return await clearOwnAttachments(sessionId, own);
+  } catch {
+    return clearOwnAttachments(sessionId, own, true);
+  }
+}
+
+/** Clears the files just sent, unless storage holds files another tab stored since this tab last stored or restored
+ *  them; resolves false then. The stored record decides, in the transaction, which revision the tombstone takes, and
+ *  the marker is published from what that transaction committed, so nothing is announced that storage did not do. */
+export function clearSentAttachments(sessionId: string): Promise<boolean> {
+  attachmentGenerations.set(sessionId, (attachmentGenerations.get(sessionId) ?? 0) + 1);
+  return chainAttachmentWrite(sessionId, async () => {
+    const own = ownAttachmentRevs.get(sessionId);
+    if (!own) return true;
+    const { cleared, state } = await clearOwnStored(sessionId, own);
+    const published = cleared ? { saved: false, rev: cleared } : state;
+    if (published && writeMarker(sessionId, published.saved, published.rev)) notify(sessionId);
+    if (cleared) clearDraftPersistFailure(sessionId);
+    await reconcileMarker(sessionId);
+    return cleared !== null || !state?.saved;
+  }).catch(() => false);
+}
+
 /** Null when the read failed, which is not the same as no draft: callers must not overwrite it. */
 export async function getDraftAttachments(sessionId: string): Promise<PromptAttachmentInput[] | null> {
   if (!hasDraftAttachments(sessionId)) return [];
   try {
     // Queued writes land first, and a clear among them leaves nothing to restore.
     await attachmentWrites.get(sessionId);
-    if (!hasDraftAttachments(sessionId)) return [];
-    const stored = await loadAttachments(sessionId);
+    const marker = readMarker(sessionId);
+    if (!marker?.saved) return [];
+    const record = await loadAttachments(sessionId);
+    if (record) adoptStoredRevision(sessionId, record.rev);
     toastedRestoreSessions.delete(sessionId);
-    const restored = Array.isArray(stored) ? stored.filter(isPromptAttachmentInput) : [];
+    const restored = Array.isArray(record?.attachments) ? record.attachments.filter(isPromptAttachmentInput) : [];
     // A saved marker over a tombstone (an interrupted tab never repaired it) would keep the draft dot up.
     if (restored.length === 0) void reconcileMarker(sessionId);
     return restored;
@@ -367,12 +439,16 @@ export function setDraftAttachments(
     try {
       if (!marked) throw new Error("draft marker not written");
       const stored = await saveAttachments(sessionId, attachments, rev);
+      if (stored) adoptStoredRevision(sessionId, rev);
       clearDraftPersistFailure(sessionId);
       await reconcileMarker(sessionId);
       return stored;
     } catch {
       // A newer write or a clear in this tab owns the state now, and must not be warned about.
-      if (attachmentGenerations.get(sessionId) !== generation) return false;
+      if (attachmentGenerations.get(sessionId) !== generation) {
+        await reconcileMarker(sessionId, rev);
+        return false;
+      }
       // Exact-or-none: replace this write's record with a clear at its revision, which leaves any
       // newer state (another tab's draft) alone.
       await recordClear(sessionId, rev).catch(() => {});

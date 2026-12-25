@@ -204,7 +204,9 @@ describe("AcpRuntime", () => {
     expect(sendPrompt).toHaveBeenCalledOnce();
     expect(session.releaseSend).not.toBeNull();
     expect(window.localStorage.getItem("acp:draft:sess-onnew")).toBeNull();
-    expect(window.localStorage.getItem("acp:draft-attachments-v2:sess-onnew")).not.toMatch(/^S:/);
+    await vi.waitFor(() =>
+      expect(window.localStorage.getItem("acp:draft-attachments-v2:sess-onnew")).not.toMatch(/^S:/),
+    );
     expect(sendPrompt.mock.calls[0]?.[1]).toEqual([stored]);
     await vi.waitFor(async () => expect(await getDraftAttachments("sess-onnew")).toEqual([]));
     await act(async () => session.releaseSend?.());
