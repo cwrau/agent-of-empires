@@ -271,7 +271,9 @@ impl NativeSessionStore {
                 && row.title == instance.title,
             crate::session::LifecycleReservationError::Superseded
         );
+        let before = row.status;
         update(row);
+        row.status = crate::server::limit_hold::shown(&row.id, before, row.status);
         self.state
             .mutation_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

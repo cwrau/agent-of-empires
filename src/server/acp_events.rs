@@ -743,6 +743,12 @@ async fn listen_to_acp_events(
         {
             seed_boot_status(&state, &frame.session_id).await;
         }
+        // Held before the stop moves the row, so no subscriber reads the turn as finished.
+        if matches!(frame.event.as_ref(), crate::acp::state::Event::Stopped { reason, .. } if reason == "rate_limited")
+            && crate::server::acp_reconciler::will_fail_over(&state, &frame.session_id).await
+        {
+            crate::server::limit_hold::hold(&state, &frame.session_id);
+        }
         // Identity and capability updates share lifecycle snapshot exclusion.
         let mutation_lock = if acp_change.is_some() || load_session_capability.is_some() {
             Some(state.instance_lock(&frame.session_id).await)
@@ -2142,7 +2148,7 @@ fn commit_status_intent(
     if revival_pending_clears_on(target) {
         inst.plugin_revival_pending = false;
     }
-    if inst.status == target {
+    if crate::server::limit_hold::absorbs(&inst.id, target) || inst.status == target {
         return None;
     }
     let prev = inst.status;
@@ -2184,8 +2190,8 @@ async fn persist_last_idle_at(
 /// `ElicitationResolved`) before the turn's `Stopped`, so an answered-then-
 /// completed turn still ends on this edge and needs no case of its own. A
 /// direct `Waiting -> Idle` means the turn stopped while still blocked on the
-/// user, who is by construction present for it. Successful and parked stops
-/// project `Idle`; `prompt_failed` projects `Error`, so it does not mark unread.
+/// user, who is by construction present for it. `prompt_failed` and a turn cut
+/// by a usage limit project `Error`, so they do not mark unread.
 pub(super) fn should_mark_acp_unread(
     inst: &Instance,
     old_status: Status,

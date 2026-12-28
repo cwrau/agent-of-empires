@@ -15098,6 +15098,84 @@ async fn reaper_pass(state: &Arc<AppState>, id: &str) {
     .expect("the failover task must finish");
 }
 
+/// A turn cut by a usage limit reads as running while another account can carry it on, and as
+/// an error once none can.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_limited_turn_is_not_reported_as_ended_while_a_failover_is_owed() {
+    for (limited, held) in [(&[][..], true), (&["b", "c"][..], false)] {
+        let (state, row, _a, _b, _c) = preferring_pool_fixture(limited).await;
+        let mut sentinel = row.clone();
+        sentinel.id = "sentinel".into();
+        {
+            let mut rows = state.instances.write().await;
+            rows[0].status = Status::Running;
+            rows.push(sentinel);
+        }
+        let mut changes = state.status_tx.subscribe();
+        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+        tokio::task::yield_now().await;
+        for (session_id, reason, sidebar_status) in [
+            (row.id.clone(), "rate_limited", None),
+            ("sentinel".into(), "prompt_complete", Some(Status::Running)),
+        ] {
+            state
+                .acp_events_tx
+                .send(crate::server::AcpBroadcastFrame {
+                    session_id,
+                    seq: 2,
+                    event: Arc::new(crate::acp::Event::Stopped {
+                        reason: reason.into(),
+                        initiator: None,
+                    }),
+                    worker_generation: None,
+                    sidebar_status,
+                    recorded_at: None,
+                })
+                .expect("the listener is subscribed");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while state.instances.read().await[1].status != Status::Running {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both frames apply");
+        listener.abort();
+
+        if held {
+            assert_eq!(state.instances.read().await[0].status, Status::Running);
+            crate::server::limit_hold::release(&state, &row.id).await;
+        }
+        assert_eq!(state.instances.read().await[0].status, Status::Error);
+        let seen: Vec<_> = std::iter::from_fn(|| changes.try_recv().ok())
+            .filter(|change| change.instance_id == row.id)
+            .map(|change| (change.old, change.new))
+            .collect();
+        assert_eq!(seen, [(Status::Running, Status::Error)], "{limited:?}");
+    }
+}
+
+/// The restart a failover runs is not visible in the row's status.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_held_row_stays_running_through_the_failover_restart() {
+    let (launcher, _launches) = rate_limited_then_working_launcher(0);
+    let (state, row, _home, _a, _b, _c) = failover_pool_fixture(launcher).await;
+    state.instances.write().await[0].status = Status::Running;
+    crate::server::limit_hold::hold(&state, &row.id);
+    let mut changes = state.status_tx.subscribe();
+
+    reaper_pass(&state, &row.id).await;
+
+    let live = state.instances.read().await[0].clone();
+    assert_eq!((live.tool.as_str(), live.status), ("b", Status::Running));
+    let seen: Vec<_> = std::iter::from_fn(|| changes.try_recv().ok())
+        .map(|change| change.new)
+        .collect();
+    assert!(seen.iter().all(|new| *new == Status::Running), "{seen:?}");
+}
+
 /// B rejects `initialize` for a rate limit. The limit is B's: it is recorded against B, stays out
 /// of A's state and of the session's log, and the next pass moves on to C.
 #[tokio::test]

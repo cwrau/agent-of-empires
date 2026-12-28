@@ -704,6 +704,7 @@ pub(super) fn replace_committed_profiles<const N: usize>(
                     }
                 }
                 row.last_accessed_at = row.last_accessed_at.max(previous.last_accessed_at);
+                row.status = crate::server::limit_hold::shown(&row.id, previous.status, row.status);
             }
             if row.is_archived() {
                 row.settle_archived_status();

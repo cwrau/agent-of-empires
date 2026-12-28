@@ -25,6 +25,7 @@ pub(crate) mod idle_reap;
 pub(crate) mod ingress;
 pub(crate) mod ip_discovery;
 pub mod lifecycle_feed;
+pub(crate) mod limit_hold;
 pub mod live_ws;
 pub mod login;
 mod mcp;

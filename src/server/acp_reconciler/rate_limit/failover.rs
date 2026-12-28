@@ -803,6 +803,25 @@ pub(crate) fn pending_target(
     .map(|account| account.tool.clone())
 }
 
+/// Whether the park `id` just hit has an account to fail over to.
+pub(crate) async fn will_fail_over(state: &Arc<AppState>, id: &str) -> bool {
+    let Some(row) = crate::server::api::find_instance(state, id).await else {
+        return false;
+    };
+    let store = Arc::clone(&state.acp_event_store);
+    tokio::task::spawn_blocking(move || {
+        let settings = Settings::of(
+            &crate::session::config::profile_config::resolve_config_or_warn(&row.source_profile),
+        );
+        store.rate_limit_park(&row.id).is_some_and(|park| {
+            let streak = store.rate_limit_redelivery_streak(&row.id);
+            pending_target(&row, &settings, &park, streak, &store).is_some()
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Set when a parked `row` has no other pool account to go to.
 pub(crate) fn pool_exhausted(
     row: &Instance,
@@ -894,6 +913,9 @@ pub(super) async fn maybe_fail_over(
     };
     let Ok(permit) = Arc::clone(&PERMITS).try_acquire_owned() else {
         tracing::debug!(target: "acp.supervisor", session = %row.id, "rate-limit failover: waiting for a free restart slot");
+        if crate::server::limit_hold::is_held(&row.id) {
+            crate::server::limit_hold::hold(state, &row.id);
+        }
         return true;
     };
     let Some(claim) = InFlight::claim(&row.id, &target) else {
@@ -940,6 +962,7 @@ pub(super) async fn maybe_fail_over(
                     error = %error.message,
                     "rate-limit failover: not performed; the normal rate-limit handling stays"
                 );
+                crate::server::limit_hold::release(&state, &id).await;
             }
         }
     });

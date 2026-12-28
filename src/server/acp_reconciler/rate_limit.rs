@@ -11,11 +11,10 @@ use super::{is_resumable, query_store, resolve_per_profile, AppState};
 use crate::acp::state::RATE_LIMIT_EXHAUSTED_RETRIES_REASON;
 
 mod failover;
-#[cfg(test)]
 pub(crate) use failover::in_flight as failover_in_flight;
 pub(crate) use failover::{
     account_key as launch_account, clear_served_accounts, first_free_account_blocking,
-    note_failed_swap, pool_exhausted, preferred_account,
+    note_failed_swap, pool_exhausted, preferred_account, will_fail_over,
 };
 pub(crate) use failover::{pending_target as failover_target, Settings as FailoverSettings};
 
@@ -549,6 +548,10 @@ async fn reap_rate_limit_resumes_at(
         {
             skip("an account failover owns this park");
             continue;
+        }
+        // A running swap has already moved the row off the park's account.
+        if !failover::in_flight(&id) {
+            crate::server::limit_hold::release(state, &id).await;
         }
         if !auto_resume && !scheduled_due {
             skip("not enabled for this profile");

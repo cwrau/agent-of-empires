@@ -26,12 +26,12 @@ pub(crate) use rate_limit::MAX_SCHEDULED_WAKE_FAILURES;
 pub(crate) use rate_limit::{
     discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,
 };
-#[cfg(test)]
-pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes, ContinuationOutcome};
 pub(crate) use rate_limit::{
-    failover_target, first_free_account_blocking, launch_account, note_failed_swap, pool_exhausted,
-    preferred_account, FailoverSettings,
+    failover_in_flight, failover_target, first_free_account_blocking, launch_account,
+    note_failed_swap, pool_exhausted, preferred_account, will_fail_over, FailoverSettings,
 };
+#[cfg(test)]
+pub(crate) use rate_limit::{reap_rate_limit_resumes, ContinuationOutcome};
 pub(crate) use resume::{trigger_resume_background, trigger_resume_observing, ResumeTrigger};
 
 use resume::{resume_one, ResumeTarget};

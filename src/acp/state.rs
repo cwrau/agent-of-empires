@@ -944,6 +944,9 @@ pub struct AcpState {
     pub recent_diffs: Vec<DiffPreview>,
     pub thinking: Option<ThinkingSignal>,
     pub rate_limit: Option<RateLimitInfo>,
+    /// A usage limit ended the last turn and no turn has started since.
+    #[serde(default)]
+    pub cut_by_limit: bool,
     #[serde(default)]
     pub usage: Option<SessionUsage>,
     #[serde(default)]
@@ -1031,7 +1034,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 5;
+pub const FOLD_VERSION: u32 = 6;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1066,6 +1069,7 @@ impl AcpState {
             recent_diffs: _,
             thinking: _,
             rate_limit: _,
+            cut_by_limit: _,
             usage: _,
             available_commands: _,
             available_modes: _,
@@ -1644,6 +1648,7 @@ impl AcpState {
             | SidebarPhase::PromptFailed
             | SidebarPhase::PromptFailedDisconnected => Status::Error,
             SidebarPhase::Waiting => Status::Waiting,
+            SidebarPhase::Idle if self.cut_by_limit => Status::Error,
             // Subagent and late parent events re-arm `Active` while a question is open.
             SidebarPhase::Active if self.has_pending_request() => Status::Waiting,
             SidebarPhase::Active => Status::Running,
@@ -2186,6 +2191,7 @@ impl AcpState {
             self.cancelling = false;
         }
         self.rate_limit = None;
+        self.cut_by_limit = false;
         // Advisories describe the turn they arrived in, so a new prompt retires
         // them, except the degraded-proxy banner. Their transcript rows keep the history.
         let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
@@ -2248,8 +2254,13 @@ impl AcpState {
         self.compaction_tool_id = None;
         self.in_flight_tool = None;
         self.thinking = None;
-        if reason != "rate_limited" && reason != RATE_LIMIT_EXHAUSTED_RETRIES_REASON {
+        if reason == "rate_limited" || reason == RATE_LIMIT_EXHAUSTED_RETRIES_REASON {
+            self.cut_by_limit = true;
+        } else {
             self.rate_limit = None;
+            if reason == "prompt_complete" {
+                self.cut_by_limit = false;
+            }
         }
     }
 
@@ -2894,6 +2905,23 @@ mod tests {
 
     /// The sidebar projection over event sequences, including the ones the old
     /// per-event table got right only by reading outside activity flags.
+    #[test]
+    fn a_turn_cut_by_a_limit_is_an_error_until_the_next_turn() {
+        let mut state = applied([prompt("go"), stopped("rate_limited")]);
+        assert_eq!(state.sidebar_status(), Status::Error);
+        state
+            .apply_event(
+                3,
+                Event::AcpSessionAssigned {
+                    acp_session_id: "a".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(state.sidebar_status(), Status::Error);
+        state.apply_event(4, prompt("go")).unwrap();
+        assert_eq!(state.sidebar_status(), Status::Running);
+    }
+
     #[test]
     fn sidebar_status_projects_the_folded_events() {
         use super::test_support::chunk;
